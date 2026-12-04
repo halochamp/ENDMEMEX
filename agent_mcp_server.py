@@ -83,7 +83,8 @@ START_USAGE_HINT = (
     " Hint: call endeavor_agent_start with JSON like "
     f"{START_USAGE_EXAMPLE}. Copy-ready Claude example: {START_USAGE_EXAMPLES['claude']}. "
     f"Copy-ready Antigravity example: {START_USAGE_EXAMPLES['antigravity']}. "
-    "Required fields are target and prompt; "
+    "Required fields are target and prompt (to continue an earlier job pass resume_run_id and prompt instead; "
+    "target is then optional); "
     "target must be codex, claude, or antigravity; role is worker, reviewer, or advisor; "
     "access is read_only or workspace_write, and workspace_write requires role=worker. "
     f"{MODEL_SELECTION_GUIDANCE} {AGENT_OPERATING_PRINCIPLES}"
@@ -95,7 +96,12 @@ SERVER_INSTRUCTIONS = (
     "start for one cold, self-contained task, then poll status with the returned run_id; status includes "
     "incremental progress_tail chunks while the model is running. Report those chunks to the "
     "user instead of waiting silently for terminal output. Use cancel only when the run should "
-    "stop. Reviewer and advisor roles always remain read-only. Claude and Antigravity workspace-write "
+    "stop. Every run opens a resumable job unless one_shot=true: to continue the same conversation "
+    "(the CLI session is kept) call start again with resume_run_id=<a run_id of the job> and a new prompt "
+    "(role/access/model are inherited; only one turn of a job runs at a time); call close when the job is "
+    "finished and jobs to list the open ones (use it if you lost a run_id); an open job untouched for "
+    f"{agent_delegate.idle_days_text()} is closed automatically. "
+    "Reviewer and advisor roles always remain read-only. Claude and Antigravity workspace-write "
     "workers receive edit tools but no shell: Claude gets Read/Grep/Glob/Edit/Write with acceptEdits "
     "and no Bash preapproval; Antigravity gets --mode accept-edits, which auto-applies file edits but "
     "still denies run_command since --dangerously-skip-permissions is never passed. Use Codex or the "
@@ -126,6 +132,19 @@ CANCEL_ANNOTATIONS = {
     "openWorldHint": False,
 }
 
+CLOSE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+JOBS_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
 RUN_ID_PROPERTY = {
     "type": "string",
     "pattern": RUN_ID_PATTERN,
@@ -143,7 +162,13 @@ TOOLS = [
             f"Antigravity example: {START_USAGE_EXAMPLES['antigravity']}. "
             f"{MODEL_SELECTION_GUIDANCE} "
             f"{AGENT_OPERATING_PRINCIPLES} "
-            "The required fields are target and prompt; invalid arguments return [error] with a usage hint. "
+            "The required fields are target and prompt (target may be omitted when resume_run_id is given); "
+            "invalid arguments return [error] with a usage hint. "
+            "RESUMABLE JOBS: unless one_shot=true the run opens a job whose CLI session is kept, and the "
+            "response carries job_id and a resume_hint. To continue that conversation call start again with "
+            "resume_run_id=<any run_id of the job> and a new prompt: the child remembers earlier turns and "
+            "role/access/model/reasoning_effort/cwd are inherited (do not pass them). Only one turn of a job "
+            "runs at a time; call endeavor_agent_close when the job is finished. "
             "Explicit workspace_write is allowed only for role=worker: Codex uses its workspace "
             "sandbox; Claude receives Read/Grep/Glob/Edit/Write without Bash or bare edit "
             "preapproval; Antigravity (agy) gets --mode accept-edits, which auto-applies file edits "
@@ -212,8 +237,25 @@ TOOLS = [
                     "pattern": "^[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+$",
                     "description": "Optional ENDMEMEX record ID for provenance attribution.",
                 },
+                "resume_run_id": {
+                    "type": "string",
+                    "pattern": RUN_ID_PATTERN,
+                    "description": (
+                        "Continue the conversation of the job this earlier run belongs to (same CLI session, "
+                        "child remembers earlier turns). Then target is optional and role/access/model/"
+                        "reasoning_effort must be omitted (inherited). Fails with a clear message if the job "
+                        "is closed, still running a turn, or the run was started with one_shot."
+                    ),
+                },
+                "one_shot": {
+                    "type": "boolean",
+                    "description": (
+                        "true = do not keep the CLI session (old behaviour: cannot be resumed). Default false: "
+                        "the run opens a resumable job."
+                    ),
+                },
             },
-            "required": ["target", "prompt"],
+            "required": ["prompt"],
         },
     },
     {
@@ -224,7 +266,9 @@ TOOLS = [
             "new progress to the user instead of waiting silently. A status check may repair "
             "stale state to worker_died when its "
             "manager no longer exists, so it is not annotated as strictly read-only. Poll this "
-            "tool instead of blocking the MCP server with a long wait."
+            "tool instead of blocking the MCP server with a long wait. For a run of a job the state also "
+            "carries job_id, turn, session_id, job_status and, once the run is finished and the job is "
+            "open, a resume_hint."
         ),
         "annotations": STATUS_ANNOTATIONS,
         "inputSchema": {
@@ -250,6 +294,38 @@ TOOLS = [
             "required": ["run_id"],
         },
     },
+    {
+        "name": "endeavor_agent_close",
+        "description": (
+            "Ends a resumable job: it can no longer be resumed (its runs then age out like any finished "
+            "run). Pass any run_id of the job or the job_id. Idempotent. Refused while a turn of the job is "
+            "still running (wait for it or cancel it first). The CLI's own session files are not deleted. "
+            f"An open job untouched for {agent_delegate.idle_days_text()} is closed automatically."
+        ),
+        "annotations": CLOSE_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"run_id": RUN_ID_PROPERTY},
+            "required": ["run_id"],
+        },
+    },
+    {
+        "name": "endeavor_agent_jobs",
+        "description": (
+            "READ-ONLY. Lists resumable jobs, newest first: job_id, target, role, title (first line of the "
+            "first prompt), turns, last_run_id, last_run_status, active_run. Use it to find the run_id to "
+            "resume or close when you no longer have it. Open jobs only unless include_closed=true."
+        ),
+        "annotations": JOBS_ANNOTATIONS,
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "include_closed": {"type": "boolean", "description": "Also list closed jobs (default false)."},
+            },
+        },
+    },
 ]
 
 TOOL_BY_NAME = {tool["name"]: tool for tool in TOOLS}
@@ -266,6 +342,9 @@ def _validate_value(name: str, value: object, schema: dict) -> str | None:
             return f"{name} must be <= {schema['maxLength']} characters"
         if schema.get("pattern") and not re.fullmatch(schema["pattern"], value):
             return f"{name} has an invalid format"
+    elif expected == "boolean":
+        if not isinstance(value, bool):
+            return f"{name} must be true or false"
     elif expected == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
             return f"{name} must be an integer"
@@ -295,13 +374,23 @@ def validate_arguments(name: str, args: object) -> str | None:
     unknown = sorted(set(args) - set(properties))
     if unknown:
         return _with_start_usage_hint(name, f"unknown argument(s): {', '.join(unknown)}")
-    missing = [key for key in schema.get("required", []) if key not in args]
+    required = schema.get("required", [])
+    if name == "endeavor_agent_start" and "resume_run_id" not in args:
+        required = ["target", "prompt"]  # target is only optional when resuming
+    missing = [key for key in required if key not in args]
     if missing:
         return _with_start_usage_hint(name, f"missing required argument(s): {', '.join(missing)}")
     for key, value in args.items():
         error = _validate_value(key, value, properties[key])
         if error:
             return _with_start_usage_hint(name, error)
+    if name == "endeavor_agent_start" and "resume_run_id" in args:
+        inherited = [key for key in ("role", "access", "model", "reasoning_effort") if key in args]
+        if inherited:
+            return ("a resumed turn inherits role/access/model/reasoning_effort from its job; omit: "
+                    + ", ".join(inherited))
+        if args.get("one_shot"):
+            return "one_shot cannot be combined with resume_run_id (a resumed turn always continues a job)"
     if name == "endeavor_agent_start":
         role = args.get("role", "worker")
         access = args.get("access", "read_only")
@@ -334,6 +423,14 @@ def run_backend(
     stderr = result.stderr.strip()
     detail = stdout or stderr or "no diagnostic output"
     if result.returncode != 0:
+        # A job request the backend refused on purpose (closed job, busy turn, wrong target ...) carries its
+        # own explanation: show that sentence instead of a wrapped JSON blob.
+        try:
+            refusal = json.loads(stdout)
+        except json.JSONDecodeError:
+            refusal = None
+        if isinstance(refusal, dict) and refusal.get("status") in ("rejected", "open") and refusal.get("error"):
+            return f"[error] {refusal['error']}"
         return f"[error] agent_delegate exited {result.returncode}: {detail[-OUTPUT_DETAIL_CHARS:]}"
     try:
         payload = json.loads(stdout)
@@ -445,12 +542,41 @@ def admitted_start(command: list[str], run_id: str) -> str:
         return f"[error] delegation admission control failed: {exc}"
 
 
+def _start_resume(args: dict) -> str:
+    """Start the next turn of an existing job. The CLI inherits role/access/model/cwd from the job."""
+    resume_id = args["resume_run_id"]
+    status = run_backend(["status", resume_id, "--json"])
+    try:
+        state = json.loads(status)
+    except json.JSONDecodeError:
+        return (f"[error] resume_run_id {resume_id}: run not found or unreadable (runs are kept 14 days, "
+                "longer while their job is open); call endeavor_agent_jobs to list open jobs")
+    target = state.get("target") if isinstance(state, dict) else None
+    if not target:
+        return f"[error] resume_run_id {resume_id}: run has no target; call endeavor_agent_jobs to list open jobs"
+    if args.get("target") and args["target"] != target:
+        return (f"[error] resume_run_id {resume_id} belongs to target {target}; "
+                "a resumed turn must use the same target (omit target)")
+    run_id = uuid.uuid4().hex
+    command = [
+        target, "--background", "--isolated", "--stream-progress",
+        "--run-id", run_id, "--timeout", str(args.get("timeout", 900)),
+        "--resume-from", resume_id,
+    ]
+    if args.get("parent_record"):
+        command += ["--parent-record", args["parent_record"]]
+    command += ["--", args["prompt"]]
+    return admitted_start(command, run_id)
+
+
 def call(name: str, args: object) -> str:
     validation_error = validate_arguments(name, args)
     if validation_error:
         return f"[error] {validation_error}"
     assert isinstance(args, dict)
 
+    if name == "endeavor_agent_start" and "resume_run_id" in args:
+        return _start_resume(args)
     if name == "endeavor_agent_start":
         run_id = uuid.uuid4().hex
         access = args.get("access", "read_only")
@@ -465,6 +591,8 @@ def call(name: str, args: object) -> str:
             "--sandbox", sandbox,
             "--timeout", str(args.get("timeout", 900)),
         ]
+        if not args.get("one_shot"):
+            command.append("--keep-session")  # open a resumable job (sessions are persisted)
         if args.get("model"):
             command += ["--model", args["model"]]
         if args.get("reasoning_effort"):
@@ -485,6 +613,10 @@ def call(name: str, args: object) -> str:
         return run_backend(["status", args["run_id"], "--json"])
     if name == "endeavor_agent_cancel":
         return run_backend(["cancel", args["run_id"]])
+    if name == "endeavor_agent_close":
+        return run_backend(["close", args["run_id"]])
+    if name == "endeavor_agent_jobs":
+        return run_backend(["jobs", *(["--all"] if args.get("include_closed") else [])])
     return "[error] unknown Endeavor agent tool"
 
 

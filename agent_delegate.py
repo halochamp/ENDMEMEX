@@ -8,9 +8,10 @@ WHEN TO USE (agent-facing): the applicable delegation/advisor policy authorizes
 one supported CLI to do a bounded piece of work without the user switching
 tools. Worker runs are user-gated; reviewers and advisors remain read-only.
 The sub-agent runs headless, does the task, prints its answer, and exits. For
-long multi-phase handoffs use
-the ENDMEMEX checkpoint/handoff workflow instead (see AGENT.md); this
-wrapper is for one-shot delegation only.
+A run started with --keep-session opens a resumable JOB: `--resume-from RUN_ID` runs the next
+turn in the same CLI session (codex/claude/agy), `close RUN_ID` ends the job and
+`jobs` lists open ones. For long multi-phase handoffs between agents use
+the ENDMEMEX checkpoint/handoff workflow instead (see AGENT.md).
 
 USAGE:
 
@@ -146,6 +147,7 @@ from delegate_lifecycle import (
     classify_error,
     effective_model,
     effective_reasoning_effort,
+    extract_session_id,
     infer_caller,
     is_transient,
     now_iso,
@@ -176,6 +178,7 @@ BACKGROUND_NEXT_ACTION = (
     "to consume; otherwise arrange status/wait polling for this run_id."
 )
 RUN_DIR_MAX_AGE_DAYS = 14  # artifacts of a finished run are debugging material, not a durable record
+JOB_IDLE_MAX_AGE_DAYS = 1  # an open job nobody touched for this long is closed automatically
 ROLES = ("worker", "reviewer", "advisor")
 
 
@@ -229,6 +232,7 @@ def prune_old_runs(now: float | None = None) -> int:
     Wrapped so it can never propagate: this is called on the start path, and
     a permission error or a directory being deleted concurrently must not be
     able to stop a new run from starting."""
+    close_idle_jobs(now)
     cutoff = (now if now is not None else time.time()) - RUN_DIR_MAX_AGE_DAYS * 86_400
     removed = 0
     try:
@@ -243,6 +247,13 @@ def prune_old_runs(now: float | None = None) -> int:
                     state = _read_json(state_path)
                     prunable = state.get("status") in TERMINAL_STATUSES
                     age_source = state_path.stat().st_mtime
+                    if prunable and state.get("job_id"):
+                        owning_job = read_job(state["job_id"])
+                        if owning_job and owning_job.get("status") == "open":
+                            continue  # the conversation can still be resumed from this run
+                        closed_at = _iso_epoch(owning_job.get("closed_at")) if owning_job else None
+                        if closed_at is not None and closed_at > cutoff:
+                            continue  # keep a just-closed job's runs RUN_DIR_MAX_AGE_DAYS so the reason stays visible
                 except (OSError, json.JSONDecodeError, AttributeError):
                     # No parseable state: only mtime can date it, and only a
                     # long-cold directory is safe to assume abandoned.
@@ -319,6 +330,265 @@ def read_run_state(run_id: str) -> dict:
     activity.extend(path.stat().st_mtime for path in directory.glob("*.log"))
     state["last_activity_epoch"] = max(activity)
     return state
+
+
+# --------------------------------------------------------------------------------------
+# Jobs: a resumable conversation made of consecutive runs (turns) that share one CLI session.
+# The first run opens the job (job_id == that run's id); `--resume-from RUN_ID` runs the next
+# turn in the same session; `close` ends it. job.json lives in the first run's directory and
+# prune_old_runs never deletes the runs of an open job.
+# --------------------------------------------------------------------------------------
+JOB_FILE = "job.json"
+JOB_LOCK = "job.lock"
+# Everything a resumed turn inherits from its job (the caller only supplies prompt/timeout).
+JOB_INHERITED = ("target", "cwd", "role", "sandbox", "model", "reasoning_effort",
+                 "allowed_tools", "available_tools", "permission_mode")
+RESUME_HINT = ("To continue this conversation call endeavor_agent_start with resume_run_id={run_id} "
+               "and a new prompt; call endeavor_agent_close when the job is finished.")
+
+
+def idle_days_text(days: float = JOB_IDLE_MAX_AGE_DAYS) -> str:
+    """'1 day' / '30 days': the single wording used wherever the idle limit is shown."""
+    return f"{days:g} day" + ("" if days == 1 else "s")
+
+
+class JobError(Exception):
+    """A job request that cannot be honoured; the message says what to do instead."""
+
+
+def read_job(job_id: object) -> dict | None:
+    try:
+        return _read_json(run_dir(str(job_id)) / JOB_FILE)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _locked_job(job_id: str, mutate):
+    """Run ``mutate(job)`` under the job's lock; ``mutate`` may raise JobError. Persists the result."""
+    directory = run_dir(job_id)
+    with (directory / JOB_LOCK).open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            job = _read_json(directory / JOB_FILE)
+            result = mutate(job)
+            job["updated_at"] = now_iso()
+            _atomic_json(directory / JOB_FILE, job)
+            return result
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _turn_is_active(run_id: object) -> bool:
+    if not run_id:
+        return False
+    try:
+        state = _read_json(run_dir(str(run_id)) / "state.json")
+    except (OSError, ValueError, json.JSONDecodeError):
+        return False  # directory gone: nothing is running
+    return state.get("status") not in TERMINAL_STATUSES
+
+
+def _iso_epoch(value: object) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def close_idle_jobs(now: float | None = None) -> int:
+    """Close open jobs untouched for JOB_IDLE_MAX_AGE_DAYS (never one with a turn running).
+
+    Called from prune_old_runs, so it runs whenever a run starts. A job without a readable
+    ``updated_at`` is left alone. Never raises: it sits on the start path."""
+    now = now if now is not None else time.time()
+    limit = JOB_IDLE_MAX_AGE_DAYS * 86_400
+    closed = 0
+    try:
+        directories = list(RUNS_DIR.iterdir()) if RUNS_DIR.is_dir() else []
+    except OSError:
+        return 0
+    for directory in directories:
+        try:
+            job = read_job(directory.name) if directory.is_dir() else None
+            if not job or job.get("status") != "open":
+                continue
+            touched = _iso_epoch(job.get("updated_at"))
+            if touched is None or now - touched < limit or _turn_is_active(job.get("active_run")):
+                continue
+
+            def mutate(current: dict):
+                # re-check under the lock: a resume may have claimed the job in the meantime
+                again = _iso_epoch(current.get("updated_at"))
+                if (current.get("status") != "open" or again is None or now - again < limit
+                        or _turn_is_active(current.get("active_run"))):
+                    return False
+                current["status"], current["closed_reason"] = "closed", "idle_timeout"
+                current["closed_at"] = datetime.fromtimestamp(now).astimezone().isoformat(timespec="seconds")
+                return True
+            if _locked_job(directory.name, mutate):
+                closed += 1
+        except (OSError, ValueError, json.JSONDecodeError, JobError):
+            continue
+    return closed
+
+
+def create_job(args: argparse.Namespace, run_id: str) -> None:
+    """Open the job whose first turn is ``run_id`` (called after the run directory exists)."""
+    job = {
+        "job_id": run_id, "status": "open", "created_at": now_iso(), "updated_at": now_iso(),
+        "closed_at": None, "session_id": None, "turns": [run_id], "active_run": run_id,
+        "title": " ".join(str(args.prompt).split())[:100],
+    }
+    for key in JOB_INHERITED:
+        job[key] = getattr(args, key, None)
+    _atomic_json(run_dir(run_id) / JOB_FILE, job)
+    args.job_id, args.turn = run_id, 1
+    update_run_state(run_dir(run_id), job_id=run_id, turn=1)
+
+
+def claim_turn(job_id: str, run_id: str) -> tuple[dict, int]:
+    """Reserve the job's single turn slot for ``run_id``; JobError says why it cannot be had."""
+    def mutate(job: dict):
+        if job.get("status") != "open":
+            why = (f"was closed automatically after being idle for {idle_days_text()}"
+                   if job.get("closed_reason") == "idle_timeout" else "is closed")
+            raise JobError(f"job {job_id} {why}; start a new run instead of resuming it")
+        if not job.get("session_id"):
+            raise JobError(f"job {job_id} has no session id yet (its first turn is still starting, or the CLI "
+                           "never reported one); poll endeavor_agent_status, or start a new run")
+        if _turn_is_active(job.get("active_run")):
+            raise JobError(f"job {job_id} still has a turn running (run {job['active_run']}); poll "
+                           "endeavor_agent_status on it (it also repairs a dead run) or cancel it first")
+        job["active_run"] = run_id
+        job["turns"] = [*job.get("turns", []), run_id]
+        return dict(job), len(job["turns"])
+    try:
+        return _locked_job(job_id, mutate)
+    except OSError as exc:
+        raise JobError(f"job {job_id} cannot be read: {exc}") from None
+
+
+def finish_turn(job_id: str, run_id: str, session_id: str | None) -> None:
+    """Free the turn slot and remember the session id the CLI reported. Best effort by design."""
+    def mutate(job: dict):
+        if job.get("active_run") == run_id:
+            job["active_run"] = None
+        if session_id:
+            job["session_id"] = session_id
+        job["last_run"] = run_id
+    _locked_job(job_id, mutate)
+
+
+def apply_resume(args: argparse.Namespace, run_id: str) -> None:
+    """Turn ``--resume-from`` into the CLI session to continue; inherits the job's settings."""
+    ref = args.resume_from
+    try:
+        state = read_run_state(ref)
+    except (OSError, ValueError, json.JSONDecodeError):
+        raise JobError(f"run {ref} not found (runs are kept 14 days, longer while their job is open); "
+                       "call endeavor_agent_jobs to list open jobs") from None
+    job_id = state.get("job_id")
+    job = read_job(job_id) if job_id else None
+    if job is None:
+        raise JobError(f"run {ref} is not part of a resumable job (it was started with one_shot, or "
+                       "before jobs existed); start a new run")
+    if args.target != job.get("target"):
+        raise JobError(f"job {job_id} belongs to target {job.get('target')}; a resumed turn must use the same target")
+    job, turn = claim_turn(job_id, run_id)
+    for key in JOB_INHERITED:
+        setattr(args, key, job.get(key))
+    args.keep_session = True
+    args.resume_session = job["session_id"]
+    args.job_id, args.turn = job_id, turn
+
+
+def _release_claim(args: argparse.Namespace, run_id: str) -> None:
+    job_id = getattr(args, "job_id", None)
+    if job_id and getattr(args, "turn", 1) != 1:
+        try:
+            finish_turn(job_id, run_id, None)
+        except Exception:  # noqa: BLE001 - releasing must never mask the original failure
+            pass
+
+
+def job_summary(job: dict) -> dict:
+    last = job.get("last_run") or (job.get("turns") or [None])[-1]
+    last_status = None
+    if last:
+        try:
+            last_status = _read_json(run_dir(str(last)) / "state.json").get("status")
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    return {
+        "job_id": job.get("job_id"), "status": job.get("status"), "target": job.get("target"),
+        "role": job.get("role"), "turns": len(job.get("turns", [])), "last_run_id": last,
+        "last_run_status": last_status, "active_run": job.get("active_run"),
+        "created_at": job.get("created_at"), "updated_at": job.get("updated_at"),
+        "title": job.get("title"),
+        "idle_days": (round((time.time() - touched) / 86_400, 1)
+                      if (touched := _iso_epoch(job.get("updated_at"))) is not None else None),
+        "closed_reason": job.get("closed_reason"),
+    }
+
+
+def list_jobs(include_closed: bool = False) -> list[dict]:
+    rows = []
+    try:
+        directories = list(RUNS_DIR.iterdir()) if RUNS_DIR.is_dir() else []
+    except OSError:
+        return []
+    for directory in directories:
+        job = read_job(directory.name) if directory.is_dir() else None
+        if job and (include_closed or job.get("status") == "open"):
+            rows.append(job_summary(job))
+    return sorted(rows, key=lambda row: str(row.get("updated_at")), reverse=True)
+
+
+def close_main(ref: str) -> int:
+    """Close a job (any of its run ids, or the job id). Idempotent; refuses while a turn is running."""
+    try:
+        job_id = read_run_state(ref).get("job_id") or ref
+    except (OSError, ValueError, json.JSONDecodeError):
+        job_id = ref
+    if read_job(job_id) is None:
+        print(json.dumps({"run_id": ref, "status": "unknown",
+                          "error": f"{ref} is not a job or a run of a job; call endeavor_agent_jobs to list open jobs"}))
+        return 3
+
+    def mutate(job: dict):
+        if job.get("status") == "closed":
+            return "job already closed"
+        if _turn_is_active(job.get("active_run")):
+            raise JobError(f"a turn is still running (run {job['active_run']}); wait for it or cancel it, then close")
+        job["status"], job["closed_at"] = "closed", now_iso()
+        return None
+    try:
+        note = _locked_job(job_id, mutate)
+    except JobError as exc:
+        print(json.dumps({"job_id": job_id, "status": "open", "error": str(exc)}))
+        return 2
+    payload = {"job_id": job_id, "status": "closed"}
+    if note:
+        payload["message"] = note
+    print(json.dumps(payload))
+    return 0
+
+
+def jobs_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="agent_delegate.py jobs")
+    parser.add_argument("--all", action="store_true", help="include closed jobs")
+    parsed = parser.parse_args(argv)
+    print(json.dumps({"jobs": list_jobs(parsed.all)}, ensure_ascii=False))
+    return 0
+
+
+def _head_text(path: Path, limit: int = 65536) -> str:
+    """First bytes of an artifact: the CLI reports its session id in its first event."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(limit).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
 
 
 def find_binary(name: str) -> str | None:
@@ -777,6 +1047,24 @@ def wait_retry_or_cancel(directory: Path, seconds: float) -> bool:
 
 
 def execute_managed(args: argparse.Namespace, run_id: str, directory: Path) -> dict:
+    try:
+        return _execute_managed(args, run_id, directory)
+    finally:
+        # Whatever happened, free the job's turn slot and remember the CLI's session id.
+        job_id = getattr(args, "job_id", None)
+        if job_id:
+            session_id = None
+            try:
+                session_id = _read_json(directory / "result.json").get("session_id")
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
+            try:
+                finish_turn(job_id, run_id, session_id)
+            except Exception:  # noqa: BLE001 - bookkeeping must never mask the run's own result
+                pass
+
+
+def _execute_managed(args: argparse.Namespace, run_id: str, directory: Path) -> dict:
     caller = args.caller or infer_caller()
     model = effective_model(args)
     reasoning_effort = effective_reasoning_effort(args)
@@ -956,6 +1244,9 @@ def execute_managed(args: argparse.Namespace, run_id: str, directory: Path) -> d
         "stderr_tail": reported_stderr[-LOG_STDERR_CHARS:],
         **progress,
         "parent_record": args.parent_record,
+        "session_id": extract_session_id(_head_text(stdout_path), args.target),
+        "job_id": getattr(args, "job_id", None),
+        "turn": getattr(args, "turn", None),
     }
     _atomic_json(directory / "result.json", result)
     update_run_state(directory, **result)
@@ -1057,6 +1348,12 @@ def build_delegate_parser() -> argparse.ArgumentParser:
     parser.add_argument("--run-id", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--isolated", action="store_true",
                         help="ignore ambient CLI customizations/MCP and disable session persistence")
+    parser.add_argument("--keep-session", action="store_true",
+                        help=("open a resumable job: keep the CLI session on disk (isolation otherwise unchanged) "
+                              "so a later run can continue it with --resume-from"))
+    parser.add_argument("--resume-from", default=None, metavar="RUN_ID",
+                        help=("run the next turn of the job this run belongs to, in the same CLI session; "
+                              "role/sandbox/model/effort/cwd are inherited from the job"))
     parser.add_argument("--stream-progress", action="store_true",
                         help="emit target CLI events incrementally for managed status polling")
     parser.add_argument("--result-format", choices=("raw", "json"), default="raw",
@@ -1112,13 +1409,48 @@ def _print_result(args: argparse.Namespace, result: dict) -> None:
             print(f"\n[agent_delegate] {result['next_action']}", file=sys.stderr)
 
 
+def _plan_job(args: argparse.Namespace, run_id: str) -> None:
+    """Decide which job this run belongs to BEFORE the request is snapshotted (the worker reads it)."""
+    if getattr(args, "resume_from", None):
+        apply_resume(args, run_id)
+    elif getattr(args, "keep_session", False):
+        args.job_id, args.turn = run_id, 1
+
+
+def _register_job(args: argparse.Namespace, run_id: str, directory: Path) -> None:
+    if not getattr(args, "job_id", None):
+        return
+    if getattr(args, "resume_from", None):
+        update_run_state(directory, job_id=args.job_id, turn=args.turn, resumed_from=args.resume_from)
+    else:
+        create_job(args, run_id)
+
+
+def _job_fields(args: argparse.Namespace, run_id: str) -> dict:
+    if not getattr(args, "job_id", None):
+        return {}
+    return {"job_id": args.job_id, "turn": args.turn, "resumable": True,
+            "resume_hint": "After this run finishes: " + RESUME_HINT.format(run_id=run_id)}
+
+
 def start_background(args: argparse.Namespace) -> int:
     # This launcher deliberately persists only an artifact/run id.  It has no
     # connection to the delegating LLM, so it cannot resume or notify that LLM
     # on completion.  The caller must have installed a poll or host trigger.
+    run_id = getattr(args, "run_id", None) or uuid.uuid4().hex
+    try:
+        _plan_job(args, run_id)
+    except JobError as exc:
+        print(json.dumps({"run_id": run_id, "status": "rejected", "error": str(exc)}, ensure_ascii=False))
+        return 2
     config = _config_from_args(args)
     config["background"] = False
-    run_id, directory = new_run(config, run_id=getattr(args, "run_id", None))
+    try:
+        run_id, directory = new_run(config, run_id=run_id)
+        _register_job(args, run_id, directory)
+    except BaseException:
+        _release_claim(args, run_id)
+        raise
     manager_log = directory / "manager.log"
     try:
         with manager_log.open("a", encoding="utf-8") as manager:
@@ -1130,6 +1462,7 @@ def start_background(args: argparse.Namespace) -> int:
     except OSError as exc:
         update_run_state(directory, status="failed", error_kind="worker_launch_failed",
                          exit_code=126, message=str(exc))
+        _release_claim(args, run_id)
         print(json.dumps({"run_id": run_id, "status": "failed", "error": str(exc)}))
         return 126
     # Do not force status back to queued: a very fast worker may already have
@@ -1138,7 +1471,7 @@ def start_background(args: argparse.Namespace) -> int:
                              manager_log=str(manager_log))
     print(json.dumps({"run_id": run_id, "status": state.get("status", "queued"),
                       "status_command": f"python3 agent_delegate.py status {run_id}",
-                      "next_action": BACKGROUND_NEXT_ACTION}))
+                      "next_action": BACKGROUND_NEXT_ACTION, **_job_fields(args, run_id)}))
     return 0
 
 
@@ -1473,6 +1806,11 @@ def status_main(run_id: str, as_json: bool = False) -> int:
             bool(request.get("stream_progress")),
             Path(str(stderr_path)) if stderr_path else None,
         ))
+    job = read_job(state["job_id"]) if state.get("job_id") else None
+    if job:
+        state["job_status"] = job.get("status")
+        if job.get("status") == "open" and state.get("status") in TERMINAL_STATUSES:
+            state["resume_hint"] = RESUME_HINT.format(run_id=run_id)
     if as_json:
         print(json.dumps(state, ensure_ascii=False))
     else:
@@ -1756,6 +2094,10 @@ def management_main(argv: list[str]) -> int | None:
         return guard_main(argv[1:])
     if command == "_worker" and len(argv) == 2:
         return worker_main(argv[1])
+    if command == "jobs":
+        return jobs_main(argv[1:])
+    if command == "close" and len(argv) == 2:
+        return close_main(argv[1])
     if command == "diagnose":
         return diagnose_main(argv[1:])
     if command == "advise":
@@ -1788,8 +2130,19 @@ def main() -> int:
         parser.error("--checkpoint requires --project")
     if args.background:
         return start_background(args)
+    run_id = getattr(args, "run_id", None) or uuid.uuid4().hex
+    try:
+        _plan_job(args, run_id)
+    except JobError as exc:
+        print(json.dumps({"run_id": run_id, "status": "rejected", "error": str(exc)}, ensure_ascii=False))
+        return 2
     config = _config_from_args(args)
-    run_id, directory = new_run(config, run_id=getattr(args, "run_id", None))
+    try:
+        run_id, directory = new_run(config, run_id=run_id)
+        _register_job(args, run_id, directory)
+    except BaseException:
+        _release_claim(args, run_id)
+        raise
     result = execute_managed(args, run_id, directory)
     _print_result(args, result)
     return int(result["exit_code"])

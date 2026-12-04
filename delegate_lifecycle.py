@@ -127,11 +127,22 @@ def effective_reasoning_effort(args: argparse.Namespace) -> str:
 def build_command(args: argparse.Namespace, binary: str) -> list[str]:
     model = effective_model(args)
     reasoning_effort = effective_reasoning_effort(args)
+    resume_session = getattr(args, "resume_session", None)
+    if not isinstance(resume_session, str) or not resume_session:
+        resume_session = None  # only a real session id string switches a run into resume mode
+    keep_session = getattr(args, "keep_session", False) is True or resume_session is not None
     if args.target == "codex":
-        cmd = [binary, "exec", "-C", args.cwd, "-s", args.sandbox,
-               "--skip-git-repo-check"]
+        if resume_session:
+            # `codex exec resume` has no -s/-C: the sandbox goes through -c and the
+            # working directory is the child's own cwd (run_child_to_files passes args.cwd).
+            cmd = [binary, "exec", "resume", "--skip-git-repo-check"]
+        else:
+            cmd = [binary, "exec", "-C", args.cwd, "-s", args.sandbox,
+                   "--skip-git-repo-check"]
         if getattr(args, "isolated", False):
-            cmd += ["--ignore-user-config", "--ignore-rules", "--ephemeral"]
+            cmd += ["--ignore-user-config", "--ignore-rules"]
+            if not keep_session:
+                cmd.append("--ephemeral")  # a resumable job must persist its session
             codex_home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
             model_cache = os.path.join(codex_home, "models_cache.json")
             if os.path.isfile(model_cache):
@@ -143,10 +154,15 @@ def build_command(args: argparse.Namespace, binary: str) -> list[str]:
                 cmd += ["-c", f'model_catalog_json="{model_cache}"']
         if model:
             cmd += ["--model", model]
+        if resume_session:
+            cmd += ["-c", f'sandbox_mode="{args.sandbox}"']
         cmd += ["-c", f'model_reasoning_effort="{reasoning_effort}"']
         if args.json or getattr(args, "stream_progress", False):
             cmd.append("--json")
-        cmd += ["--", args.prompt]
+        if resume_session:
+            cmd += ["--", resume_session, args.prompt]
+        else:
+            cmd += ["--", args.prompt]
     elif args.target == "antigravity":
         # -p takes the very next token as its value unconditionally (verified
         # safe against a prompt starting with "--"), unlike codex/claude's
@@ -156,7 +172,11 @@ def build_command(args: argparse.Namespace, binary: str) -> list[str]:
         # status:"SUCCESS" having edited a completely different file.
         cmd = [binary, "-p", args.prompt, "--add-dir", args.cwd,
                "--print-timeout", f"{args.timeout}s"]
-        if getattr(args, "isolated", False):
+        if resume_session:
+            # Continue the same conversation; a --new-project here would open a fresh
+            # project for every turn.
+            cmd += ["--conversation", resume_session]
+        elif getattr(args, "isolated", False):
             cmd += ["--new-project"]
         if model:
             cmd += ["--model", model]
@@ -176,10 +196,12 @@ def build_command(args: argparse.Namespace, binary: str) -> list[str]:
         cmd = [binary, "-p", "--model", model]
         cmd += ["--effort", reasoning_effort]
         if getattr(args, "isolated", False):
-            cmd += [
-                "--safe-mode", "--no-session-persistence",
-                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
-            ]
+            cmd += ["--safe-mode"]
+            if not keep_session:
+                cmd += ["--no-session-persistence"]  # a resumable job must persist its session
+            cmd += ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
+        if resume_session:
+            cmd += ["--resume", resume_session]
         if getattr(args, "stream_progress", False):
             cmd += ["--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         elif args.json:
@@ -198,6 +220,36 @@ def build_command(args: argparse.Namespace, binary: str) -> list[str]:
             cmd += ["--permission-mode", args.permission_mode]
         cmd += ["--", args.prompt]
     return cmd
+
+
+def extract_session_id(stdout: str, target: str) -> str | None:
+    """The CLI's own session/conversation id, read from its first JSONL events.
+
+    codex: ``thread.started.thread_id``; claude: ``system/init.session_id`` (every later event
+    repeats it); antigravity: ``init.conversation_id``. Verified against codex-cli 0.163,
+    claude 2.1.334 and agy 1.5.22 on 2026-12-03. Returns None when the CLI never reported one
+    (for example agy failing before it starts a conversation)."""
+    for line in stdout.splitlines()[:200]:
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if target == "codex" and event.get("type") == "thread.started":
+            found = event.get("thread_id")
+        elif target == "claude" and event.get("type") == "system":
+            found = event.get("session_id")
+        elif target == "antigravity" and event.get("event") == "init":
+            found = event.get("conversation_id")
+        else:
+            continue
+        if isinstance(found, str) and found:
+            return found
+    return None
 
 
 def base_entry(args: argparse.Namespace, caller: str) -> dict:
@@ -364,6 +416,12 @@ def classify_error(args: argparse.Namespace, caller: str, exit_code: int,
         )
     if any(marker in combined for marker in TRANSIENT_MARKERS):
         return "transient_service_error", "Retry with bounded backoff."
+    if isinstance(getattr(args, "resume_session", None), str) and args.resume_session:
+        return (
+            "child_failed",
+            "This turn resumed an existing session and failed: inspect stderr; if the CLI no longer has "
+            "that session (deleted/expired), start a new run instead of resuming.",
+        )
     return "child_failed", "Inspect stderr and the run artifacts."
 
 

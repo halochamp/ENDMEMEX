@@ -22,10 +22,11 @@ import agent_mcp_server as mcp
 
 
 class AgentMcpServerContractTest(unittest.TestCase):
-    def test_server_exposes_three_strictly_scoped_tools(self):
+    def test_server_exposes_five_strictly_scoped_tools(self):
         self.assertEqual(
             [tool["name"] for tool in mcp.TOOLS],
-            ["endeavor_agent_start", "endeavor_agent_status", "endeavor_agent_cancel"],
+            ["endeavor_agent_start", "endeavor_agent_status", "endeavor_agent_cancel",
+             "endeavor_agent_close", "endeavor_agent_jobs"],
         )
         for tool in mcp.TOOLS:
             with self.subTest(tool=tool["name"]):
@@ -37,6 +38,8 @@ class AgentMcpServerContractTest(unittest.TestCase):
         self.assertTrue(mcp.TOOL_BY_NAME["endeavor_agent_start"]["annotations"]["openWorldHint"])
         self.assertTrue(mcp.TOOL_BY_NAME["endeavor_agent_start"]["annotations"]["destructiveHint"])
         self.assertTrue(mcp.TOOL_BY_NAME["endeavor_agent_cancel"]["annotations"]["destructiveHint"])
+        self.assertTrue(mcp.TOOL_BY_NAME["endeavor_agent_jobs"]["annotations"]["readOnlyHint"])
+        self.assertFalse(mcp.TOOL_BY_NAME["endeavor_agent_close"]["annotations"]["destructiveHint"])
         self.assertIn(mcp.START_USAGE_EXAMPLE, mcp.SERVER_INSTRUCTIONS)
         self.assertIn(mcp.START_USAGE_EXAMPLE, mcp.TOOL_BY_NAME["endeavor_agent_start"]["description"])
         self.assertIn(mcp.MODEL_SELECTION_GUIDANCE, mcp.SERVER_INSTRUCTIONS)
@@ -195,6 +198,102 @@ class AgentMcpServerContractTest(unittest.TestCase):
             })
         self.assertEqual(run.call_args.args[0][-2:], ["--", "--review the diff"])
 
+    # ---- resumable jobs ------------------------------------------------------------------
+    def test_start_keeps_the_session_by_default_and_one_shot_opts_out(self):
+        with mock.patch.object(mcp, "admitted_start", return_value="{}") as run:
+            mcp.call("endeavor_agent_start", {"target": "codex", "prompt": "x"})
+            mcp.call("endeavor_agent_start", {"target": "codex", "prompt": "x", "one_shot": True})
+        self.assertIn("--keep-session", run.call_args_list[0].args[0])
+        self.assertNotIn("--keep-session", run.call_args_list[1].args[0])
+
+    def test_target_is_optional_only_when_resuming(self):
+        self.assertIn("missing required argument(s): target, prompt", mcp.call("endeavor_agent_start", {}))
+        only_target = mcp.call("endeavor_agent_start", {"prompt": "x"})
+        self.assertIn("missing required argument(s): target ", only_target + " ")
+        self.assertNotIn("missing required argument(s): target, prompt", only_target)
+        self.assertIn("missing required argument(s): prompt",
+                      mcp.call("endeavor_agent_start", {"resume_run_id": "12345678abcdef"}))
+        # prompt + resume_run_id is complete: no target needed
+        self.assertIsNone(mcp.validate_arguments(
+            "endeavor_agent_start", {"resume_run_id": "12345678abcdef", "prompt": "next"}))
+
+    def test_resume_rejects_inherited_arguments_and_one_shot(self):
+        base = {"resume_run_id": "12345678abcdef", "prompt": "next"}
+        for key, value in (("role", "worker"), ("access", "read_only"), ("model", "m"), ("reasoning_effort", "low")):
+            with self.subTest(key=key):
+                error = mcp.call("endeavor_agent_start", {**base, key: value})
+                self.assertTrue(error.startswith("[error] a resumed turn inherits"), error)
+                self.assertIn(key, error)
+        self.assertIn("one_shot cannot be combined",
+                      mcp.call("endeavor_agent_start", {**base, "one_shot": True}))
+        self.assertIn("one_shot must be true or false",
+                      mcp.call("endeavor_agent_start", {"target": "codex", "prompt": "x", "one_shot": "yes"}))
+
+    def test_resume_forwards_only_what_a_resumed_turn_may_set(self):
+        status = json.dumps({"run_id": "12345678abcdef", "target": "claude", "status": "completed"})
+        with mock.patch.object(mcp, "run_backend", return_value=status) as backend, \
+                mock.patch.object(mcp, "admitted_start", return_value='{"run_id":"newrun0001"}') as run:
+            result = mcp.call("endeavor_agent_start", {
+                "resume_run_id": "12345678abcdef", "prompt": "--keep going", "timeout": 600,
+                "parent_record": "AUDIT-MEM-001"})
+        self.assertEqual(result, '{"run_id":"newrun0001"}')
+        self.assertEqual(backend.call_args.args[0], ["status", "12345678abcdef", "--json"])
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], "claude")                     # target comes from the job, not the caller
+        self.assertEqual(command[command.index("--resume-from") + 1], "12345678abcdef")
+        self.assertEqual(command[command.index("--timeout") + 1], "600")
+        self.assertEqual(command[-2:], ["--", "--keep going"])
+        for inherited in ("--role", "--sandbox", "--model", "--allowed-tools", "--reasoning-effort", "--keep-session"):
+            self.assertNotIn(inherited, command)
+
+    def test_resume_explains_unknown_runs_and_target_mismatch(self):
+        with mock.patch.object(mcp, "run_backend",
+                               return_value="[error] agent_delegate exited 3: unknown"), \
+                mock.patch.object(mcp, "admitted_start") as run:
+            unknown = mcp.call("endeavor_agent_start", {"resume_run_id": "12345678abcdef", "prompt": "x"})
+        self.assertIn("run not found or unreadable", unknown)
+        self.assertIn("endeavor_agent_jobs", unknown)
+        status = json.dumps({"target": "codex", "status": "completed"})
+        with mock.patch.object(mcp, "run_backend", return_value=status), \
+                mock.patch.object(mcp, "admitted_start") as run:
+            mismatch = mcp.call("endeavor_agent_start", {
+                "resume_run_id": "12345678abcdef", "prompt": "x", "target": "claude"})
+        self.assertIn("belongs to target codex", mismatch)
+        run.assert_not_called()
+
+    def test_a_refused_job_request_is_reported_as_its_own_sentence(self):
+        refused = json.dumps({"run_id": "x", "status": "rejected",
+                              "error": "job J is closed; start a new run instead of resuming it"})
+        with mock.patch.object(mcp.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 2, stdout=refused, stderr="")):
+            self.assertEqual(mcp.run_backend(["x"]),
+                             "[error] job J is closed; start a new run instead of resuming it")
+        busy = json.dumps({"job_id": "J", "status": "open", "error": "a turn is still running (run R)"})
+        with mock.patch.object(mcp.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 2, stdout=busy, stderr="")):
+            self.assertEqual(mcp.run_backend(["close", "J"]), "[error] a turn is still running (run R)")
+        # any other non-zero exit keeps the generic wrapper
+        with mock.patch.object(mcp.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, stdout="boom", stderr="")):
+            self.assertTrue(mcp.run_backend(["x"]).startswith("[error] agent_delegate exited 1:"))
+
+    def test_close_and_jobs_are_separate_dispatches(self):
+        with mock.patch.object(mcp, "run_backend", return_value="{}") as run:
+            mcp.call("endeavor_agent_close", {"run_id": "12345678abcdef"})
+            mcp.call("endeavor_agent_jobs", {})
+            mcp.call("endeavor_agent_jobs", {"include_closed": True})
+        self.assertEqual(run.call_args_list[0].args[0], ["close", "12345678abcdef"])
+        self.assertEqual(run.call_args_list[1].args[0], ["jobs"])
+        self.assertEqual(run.call_args_list[2].args[0], ["jobs", "--all"])
+        self.assertEqual(mcp.call("endeavor_agent_close", {"run_id": "../x"}), "[error] run_id has an invalid format")
+
+    def test_instructions_tell_the_agent_how_to_resume_and_close(self):
+        for text in (mcp.SERVER_INSTRUCTIONS, mcp.TOOL_BY_NAME["endeavor_agent_start"]["description"]):
+            self.assertIn("resume_run_id", text)
+            self.assertIn("one_shot", text)
+        self.assertIn("endeavor_agent_close", mcp.TOOL_BY_NAME["endeavor_agent_start"]["description"])
+
+
     def test_status_and_cancel_are_separate_dispatches(self):
         run_id = "12345678abcdef"
         with mock.patch.object(mcp, "run_backend", return_value="{}") as run:
@@ -320,7 +419,7 @@ class AgentMcpServerContractTest(unittest.TestCase):
         responses = json.loads(lines[0])
         self.assertEqual(responses[0], {"jsonrpc": "2.0", "id": 1, "result": {}})
         self.assertEqual(responses[1]["id"], 2)
-        self.assertEqual(len(responses[1]["result"]["tools"]), 3)
+        self.assertEqual(len(responses[1]["result"]["tools"]), 5)
 
     def test_admission_limits_concurrency_and_start_rate(self):
         with tempfile.TemporaryDirectory() as tmp:

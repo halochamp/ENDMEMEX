@@ -3555,6 +3555,10 @@ one cold/self-contained task, role=worker|reviewer|advisor, and access=read_only
 by default. Retain run_id, poll endeavor_agent_status, relay only new progress,
 and let the parent verify the terminal result. workspace_write is explicit,
 worker-only, and Claude/Antigravity write workers have no shell.
+A run opens a resumable job (one_shot=true opts out): to continue the same
+conversation call endeavor_agent_start with resume_run_id=<run_id> and a new
+prompt (role/access/model are inherited), then endeavor_agent_close when done;
+endeavor_agent_jobs lists open jobs if you lost a run_id.
 MCP start example (add a "model" only after looking up a current name):
   {"target": "codex", "prompt": "Review the current diff; do not edit files.",
    "role": "reviewer", "access": "read_only",

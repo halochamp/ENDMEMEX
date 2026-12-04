@@ -1272,7 +1272,42 @@ status. Cancellation is for a run that should stop, not a substitute for
 polling. On completion, inspect the terminal result/output and artifacts before
 using the child's conclusion.
 
-The initial surface has three tools:
+### Resumable jobs (continue a conversation until it is closed)
+
+Every `endeavor_agent_start` run opens a **job** unless `one_shot` is `true`: the target
+CLI's session is kept on disk (the run is still isolated from your own CLI config/MCP) and
+the response carries `job_id`, `turn` and a `resume_hint`. To continue the same
+conversation, call `endeavor_agent_start` again with `resume_run_id` (any run of the job)
+and a new `prompt`; the child remembers the earlier turns. `target` is optional then, and
+`role`, `access`, `model`, `reasoning_effort` and the working directory are inherited from
+the job (passing them is an error). Only one turn of a job runs at a time. Finish with
+`endeavor_agent_close`; `endeavor_agent_jobs` lists open jobs (use it when a `run_id` is
+lost). An open job is never pruned while it is in use, but one untouched for 1 day
+(`JOB_IDLE_MAX_AGE_DAYS` in `agent_delegate.py`) is closed automatically (checked whenever a
+run starts; never while a turn is running); resuming it then says
+`closed automatically after being idle for 1 day`. A closed job's runs stay 14 days, then age
+out like any finished run.
+
+```text
+Tool: endeavor_agent_start   {"target": "claude", "prompt": "Remember the word MANGO-9. Reply OK."}
+Tool: endeavor_agent_status  {"run_id": "<RUN_ID>"}          -> completed, resume_hint
+Tool: endeavor_agent_start   {"resume_run_id": "<RUN_ID>", "prompt": "What was the word?"}
+Tool: endeavor_agent_jobs    {}                               -> open jobs, newest first
+Tool: endeavor_agent_close   {"run_id": "<RUN_ID>"}           -> closed; resume is refused from now on
+```
+
+How each CLI resumes (verified in the private development repo on 2026-12-03 with
+codex-cli 0.163, claude 2.1.334 and agy 1.5.22; not re-run against live CLIs in this public
+repo): codex `exec resume <thread_id>` (sandbox passed as `-c sandbox_mode`, enforced: a
+forced write on a resumed read-only turn failed with "Operation not permitted"); claude
+`--resume <session_id>`; agy `--conversation <conversation_id>` (no `--new-project` on
+resume). The id comes from the run's first event and is stored in `job.json` inside the first
+run's directory. Use `one_shot=true` for work that never needs a second turn (for example one
+image per run) so no job stays open. CLI-side session files are not deleted by `close`.
+Direct CLI equivalents: `agent_delegate.py <target> "..." --keep-session`,
+`--resume-from RUN_ID`, `close RUN_ID`, `jobs [--all]`.
+
+The surface has five tools (`endeavor_agent_start`, `_status`, `_cancel`, `_close`, `_jobs`); the first three:
 
 - `endeavor_agent_start` preallocates a run ID, starts
   `agent_delegate.py --background`, and returns the ID immediately. If the
@@ -1289,9 +1324,9 @@ The initial surface has three tools:
   remain available through `--tools` without bare global preapproval, so
   `acceptEdits` retains the working-directory edit boundary.
   Reviewer/advisor runs always remain read-only. All MCP-launched children are
-  isolated from ambient customization: Codex ignores user config/rules and is
-  ephemeral, Claude uses safe mode, no session persistence, and an explicitly
-  empty MCP configuration, and Antigravity uses `--new-project` (the CLI has
+  isolated from ambient customization: Codex ignores user config/rules, Claude
+  uses safe mode and an explicitly empty MCP configuration (a run's CLI session
+  is kept only so a job can be resumed; `one_shot=true` keeps none), and Antigravity uses `--new-project` (the CLI has
   no one-run flag to disable ambient MCP configuration, so inspect
   `agy mcp list`). Antigravity
   runs also always get `--add-dir <cwd>` and a `--print-timeout` derived from
@@ -1358,8 +1393,8 @@ adapter.
 
 ## Cross-Agent Delegation (agent_delegate.py)
 
-A parent agent can launch any supported target CLI as a headless one-shot
-sub-agent. This is the direct fallback path; prefer the managed Agent MCP
+A parent agent can launch any supported target CLI as a headless sub-agent (one-shot by
+default; `--keep-session` opens a resumable job, see "Resumable jobs" above). This is the direct fallback path; prefer the managed Agent MCP
 Server when it is connected:
 
 ```bash
